@@ -1,198 +1,386 @@
-import json
+"""
+main.py — Entry point aplikasi Multi-User Moodle Auto-Attendance Bot.
+
+Arsitektur:
+  - python-telegram-bot 21.x (asyncio native) dengan JobQueue
+  - SQLite WAL + Fernet encryption
+  - Background worker setiap 3 menit via job_queue.run_repeating()
+  - Semua operasi Moodle (blocking) dijalankan via asyncio.to_thread()
+"""
+
+import asyncio
+import html
 import logging
-import os
-import signal
-import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
-# Muat .env saat development lokal (diabaikan otomatis jika tidak ada)
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass  # python-dotenv tidak wajib di produksi jika env var sudah di-set langsung
-
-from moodle_client import MoodleClient, _msg_startup
-from notifier import TelegramNotifier
-
-# ---------------------------------------------------------------------------
-# Logging Setup
-# ---------------------------------------------------------------------------
-
-logging.basicConfig(
-    level  = logging.INFO,
-    format = "%(asctime)s | %(levelname)-8s | %(message)s",
-    datefmt= "%Y-%m-%d %H:%M:%S",
+from telegram import Bot
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
 )
+
+# Validasi konfigurasi PERTAMA KALI sebelum import modul lain yang bergantung padanya
+from config import (
+    DB_PATH,
+    MOODLE_LOGIN_URL,
+    TELEGRAM_BOT_TOKEN,
+    TZ_WIB,
+    WORKER_INTERVAL_SECONDS,
+    validate_config,
+)
+
+validate_config()  # Keluar dengan pesan instruktif jika env var tidak lengkap
+
+import database as db
+from bot_handlers import (
+    build_login_conversation,
+    cmd_absen_sekarang,
+    cmd_hapus_akun,
+    cmd_help,
+    cmd_start,
+    cmd_status,
+    cmd_template,
+    cmd_toggle,
+    handle_csv_upload,
+)
+from crypto_utils import decrypt_str
+from moodle_client import LectureMeta, msg_worker_start, run_attendance_for_user
+
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-#
-POLL_INTERVAL_SECONDS = 900   # 15 menit — sesuai kebutuhan Render Background Worker
-USERS_CONFIG_FILE     = "users.json"
+# Batasi maksimal 3 user diproses paralel ke server Moodle dalam satu waktu
+# agar cepat selesai tanpa membuat server kampus rate-limit / overload RAM VPS.
+WORKER_CONCURRENCY_LIMIT = 3
+
 
 # ---------------------------------------------------------------------------
-# Graceful Shutdown (SIGTERM handler untuk Render)
+# Background Worker Job (setiap 3 menit)
 # ---------------------------------------------------------------------------
 
-_shutdown_requested = False
-
-def _handle_sigterm(signum, frame):
+async def moodle_worker_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    Handler untuk sinyal SIGTERM yang dikirim Render saat mematikan worker.
-    Menandai flag shutdown agar loop utama bisa keluar dengan bersih
-    tanpa memotong siklus absensi yang sedang berjalan.
+    Job yang dijadwalkan setiap WORKER_INTERVAL_SECONDS detik.
+
+    Alur kerja:
+      1. Ambil hari & waktu saat ini (ZoneInfo Asia/Jakarta)
+      2. Bersihkan log absensi lama (> 30 hari) agar DB tetap ramping
+      3. Query semua jadwal yang cocok + belum log sukses hari ini
+      4. Per user: kumpulkan metadata, jalankan login + absensi di thread (paralel maks 3)
+      5. Kirim notifikasi Telegram hasil ke masing-masing user
+      6. Setiap user diisolasi dengan try-except agar user lain tidak terganggu
     """
-    global _shutdown_requested
-    logger.info("Sinyal SIGTERM diterima — menyelesaikan siklus saat ini lalu berhenti...")
-    _shutdown_requested = True
+    now = datetime.now(TZ_WIB)
+    current_day = now.strftime("%A")[:3]       # Mon, Tue, ...
+    current_time_str = now.strftime("%H:%M")   # HH:MM
 
-signal.signal(signal.SIGTERM, _handle_sigterm)
+    logger.info(
+        f"[Worker] Siklus dimulai — {now.strftime('%Y-%m-%d %H:%M:%S WIB')} "
+        f"(hari={current_day}, waktu={current_time_str})"
+    )
 
-# ---------------------------------------------------------------------------
-# User loading
-# ---------------------------------------------------------------------------
-
-def load_users(filepath: str) -> list[dict]:
-    """
-    Memuat daftar konfigurasi user dari users.json.
-
-    File users.json AMAN untuk di-commit ke Git karena hanya berisi
-    nama environment variable (misal: "ZAKY_MOODLE_USERNAME"), bukan
-    nilai aktualnya. Nilai aktual dibaca dari env var di runtime.
-
-    Di Render: set env var via dashboard Render → Environment.
-    Di lokal  : buat file .env berdasarkan .env.example.
-    """
-    if not os.path.exists(filepath):
-        logger.error(f"File konfigurasi '{filepath}' tidak ditemukan.")
-        return []
-
+    # Bersihkan log lama (>30 hari) secara ringan
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data.get("users", [])
-    except json.JSONDecodeError as e:
-        logger.error(f"Gagal mem-parsing '{filepath}': {e}")
-        return []
+        deleted_logs = db.cleanup_old_logs(30)
+        if deleted_logs > 0:
+            logger.info(f"[Worker] Membersihkan {deleted_logs} log absensi lama (>30 hari).")
+    except Exception as e:
+        logger.warning(f"[Worker] Gagal menjalankan cleanup_old_logs: {e}")
+
+    # Ambil semua jadwal aktif yang harus diproses sekarang
+    # (hari cocok, jam mulai <= sekarang, belum sukses hari ini)
+    try:
+        due_schedules = db.get_active_schedules_now(current_day, current_time_str)
+    except Exception as e:
+        logger.error(f"[Worker] Gagal query jadwal dari DB: {e}")
+        return
+
+    if not due_schedules:
+        logger.info("[Worker] Tidak ada jadwal yang perlu diproses saat ini.")
+        return
+
+    logger.info(f"[Worker] {len(due_schedules)} jadwal ditemukan untuk diproses.")
+
+    # Kelompokkan jadwal berdasarkan telegram_id
+    by_user: dict[int, list] = {}
+    for sched in due_schedules:
+        tid = sched["telegram_id"]
+        by_user.setdefault(tid, []).append(sched)
+
+    semaphore = asyncio.Semaphore(WORKER_CONCURRENCY_LIMIT)
+
+    async def _run_isolated(tid: int, schedules: list) -> None:
+        async with semaphore:
+            try:
+                await _process_user_attendance(context.bot, tid, schedules, now)
+            except Exception as e:
+                logger.error(
+                    f"[Worker] Error tidak tertangani untuk user {tid}: {e}",
+                    exc_info=True,
+                )
+
+    # Proses user secara paralel terkontrol (maksimal WORKER_CONCURRENCY_LIMIT user sekaligus)
+    await asyncio.gather(
+        *(_run_isolated(tid, scheds) for tid, scheds in by_user.items())
+    )
+
+    logger.info("[Worker] Siklus selesai.")
 
 
-# ---------------------------------------------------------------------------
-# Single-cycle runner
-# ---------------------------------------------------------------------------
-
-def run_cycle(users: list[dict]) -> None:
+async def _process_user_attendance(
+    bot: Bot,
+    telegram_id: int,
+    user_schedules: list,
+    now: datetime,
+) -> None:
     """
-    Satu siklus pengecekan dan absensi untuk semua user.
-    Dipanggil setiap POLL_INTERVAL_SECONDS dari loop utama.
+    Memproses absensi untuk satu user: validasi window waktu, kumpulkan
+    metadata, decrypt password, jalankan absensi di thread, kirim notifikasi.
     """
-    for user_conf in users:
-        client = MoodleClient(user_conf)
+    # Ambil data user dari DB (username + password terenkripsi)
+    user = db.get_user(telegram_id)
+    if not user:
+        logger.warning(f"[Worker] User {telegram_id} tidak ditemukan di DB, dilewati.")
+        return
 
-        # Lewati user yang ditandai tidak aktif (active: false di users.json)
-        if not user_conf.get("active", True):
-            logger.info(f"[{client.name}] Dilewati (active: false).")
-            continue
+    username = user["moodle_username"]
+
+    # Dekripsi password
+    try:
+        plain_password = decrypt_str(user["moodle_password_enc"])
+    except Exception as e:
+        logger.error(
+            f"[Worker] Gagal dekripsi password user {telegram_id} ({username}): {e}"
+        )
+        await _safe_send(
+            bot, telegram_id,
+            f"<b>Gagal mendekripsi password tersimpan.</b>\n"
+            f"Silakan perbarui dengan /login.\n"
+            f"<code>{html.escape(str(e)[:200])}</code>"
+        )
+        return
+
+    # Filter: hanya proses jadwal dalam window 2.5 jam (sesuai logika kode lama)
+    metas: list[LectureMeta] = []
+    skipped_window: list[str] = []
+    skipped_no_meta: list[str] = []
+
+    for sched in user_schedules:
+        lid = sched["lecture_id"]
+
+        # Window waktu: jam mulai hingga jam mulai + 2 jam 30 menit
         try:
-            lecture = client.get_current_lecture()
-
-            if not lecture:
-                logger.info(f"[{client.name}] Tidak ada jadwal aktif saat ini.")
+            start = datetime.strptime(sched["time"], "%H:%M").replace(
+                year=now.year, month=now.month, day=now.day, tzinfo=now.tzinfo
+            )
+            end = start + timedelta(hours=2, minutes=30)
+            if not (start <= now < end):
+                skipped_window.append(lid)
                 continue
+        except ValueError:
+            logger.warning(f"[Worker] Format waktu tidak valid: {sched['time']} ({lid})")
+            continue
 
-            logger.info(f"[{client.name}] Jadwal aktif ditemukan: {lecture}")
+        # Cek metadata
+        meta_row = db.get_metadata(telegram_id, lid)
+        if not meta_row:
+            skipped_no_meta.append(lid)
+            logger.warning(
+                f"[Worker] Metadata tidak ditemukan untuk '{lid}' (user {telegram_id})"
+            )
+            continue
 
-            if client.login():
-                client.mark_attendance(lecture)
-            else:
-                logger.warning(f"[{client.name}] Login gagal, absensi dilewati.")
+        metas.append(LectureMeta(
+            lecture_id=lid,
+            link=meta_row["lecture_link"],
+            attendance_type=meta_row["attendance_type"],
+            password=meta_row["password"] or "",
+        ))
 
-        except Exception as e:
-            # Safety net: pastikan error satu user tidak mematikan keseluruhan loop
-            logger.exception(f"[{client.name}] Terjadi kesalahan yang tidak terduga: {e}")
+    # Notif untuk jadwal tanpa metadata (penting agar user tahu)
+    if skipped_no_meta:
+        missing_list = "\n".join(f"  • {html.escape(lid)}" for lid in skipped_no_meta)
+        await _safe_send(
+            bot, telegram_id,
+            f"<b>Jadwal aktif tanpa metadata:</b>\n{missing_list}\n\n"
+            f"Upload <b>metadata.csv</b> agar absensi bisa berjalan."
+        )
+
+    if not metas:
+        logger.info(
+            f"[Worker] User {telegram_id} ({username}): tidak ada mata kuliah yang siap diabsen."
+        )
+        return
+
+    logger.info(
+        f"[Worker] User {telegram_id} ({username}): "
+        f"akan memproses {len(metas)} mata kuliah."
+    )
+
+    # Jalankan login + absensi di thread terpisah (blocking I/O)
+    try:
+        results = await asyncio.to_thread(
+            run_attendance_for_user,
+            username,
+            plain_password,
+            metas,
+            username,
+        )
+    except Exception as e:
+        logger.error(
+            f"[Worker] Error saat run_attendance_for_user untuk user {telegram_id}: {e}",
+            exc_info=True,
+        )
+        await _safe_send(
+            bot, telegram_id,
+            f"<b>Error tidak terduga saat menjalankan absensi:</b>\n"
+            f"<code>{html.escape(str(e)[:300])}</code>"
+        )
+        return
+
+    # Kirim hasil & catat ke attendance_logs
+    for result in results:
+        if result.skipped:
+            # Dosen belum buka sesi — tidak perlu notifikasi, ini normal
+            logger.info(
+                f"[Worker] [{username}] '{result.lecture_id}' — sesi belum dibuka, dilewati."
+            )
+            continue
+
+        if result.message:
+            await _safe_send(bot, telegram_id, result.message)
+
+        status = "success" if result.success else "failed"
+        inserted = db.log_attendance(telegram_id, result.lecture_id, status)
+        if not inserted:
+            logger.info(
+                f"[Worker] Log duplikat untuk '{result.lecture_id}' (user {telegram_id}), dilewati."
+            )
+
+
+async def _safe_send(bot: Bot, chat_id: int, text: str) -> None:
+    """Kirim pesan Telegram dengan penanganan error agar tidak crash worker."""
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+    except Exception as e:
+        logger.error(f"[Worker] Gagal mengirim notifikasi ke {chat_id}: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Startup notification
+# ---------------------------------------------------------------------------
+
+async def on_startup(application: Application) -> None:
+    """
+    Callback yang dipanggil saat bot selesai diinisialisasi.
+    Mengirim notifikasi startup ke semua user aktif.
+    """
+    logger.info("Bot berhasil diinisialisasi. Mengirim notifikasi startup...")
+    try:
+        active_users = db.get_all_active_users()
+        startup_text = msg_worker_start(len(active_users))
+        for user in active_users:
+            await _safe_send(application.bot, user["telegram_id"], startup_text)
+        logger.info(f"Notifikasi startup dikirim ke {len(active_users)} user aktif.")
+    except Exception as e:
+        logger.error(f"Gagal mengirim notifikasi startup: {e}")
+
+
+async def global_error_handler(
+    update: object, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Global error handler untuk menangkap exception dari handler/polling Telegram."""
+    logger.error(
+        f"Exception saat memproses update Telegram: {context.error}",
+        exc_info=context.error,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Application builder & handler registration
+# ---------------------------------------------------------------------------
+
+def build_application() -> Application:
+    """
+    Membangun Application python-telegram-bot dengan semua handler dan job.
+    """
+    app = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .post_init(on_startup)
+        .build()
+    )
+
+    app.add_error_handler(global_error_handler)
+
+    # ── Command handlers ────────────────────────────────────────────────────
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("template", cmd_template))
+    app.add_handler(CommandHandler("upload", cmd_template))
+    app.add_handler(CommandHandler("csv", cmd_template))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("toggle", cmd_toggle))
+    app.add_handler(CommandHandler("absen_sekarang", cmd_absen_sekarang))
+    app.add_handler(CommandHandler("hapus_akun", cmd_hapus_akun))
+
+    # ── ConversationHandler untuk /login ────────────────────────────────────
+    app.add_handler(build_login_conversation())
+
+    # ── CSV upload handler ──────────────────────────────────────────────────
+    app.add_handler(
+        MessageHandler(
+            filters.Document.FileExtension("csv"),
+            handle_csv_upload,
+        )
+    )
+
+    # ── Background worker: setiap 3 menit, pertama kali 15 detik setelah start
+    app.job_queue.run_repeating(
+        moodle_worker_job,
+        interval=WORKER_INTERVAL_SECONDS,
+        first=15,
+        name="moodle_attendance_worker",
+    )
+
+    logger.info(
+        f"Background worker dijadwalkan: interval={WORKER_INTERVAL_SECONDS}s, first=15s"
+    )
+
+    return app
 
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
-def main():
+def main() -> None:
     logger.info("=" * 60)
-    logger.info("  Moodle Auto-Attendance — Render Background Worker")
+    logger.info("  Moodle Auto-Attendance Bot — Multi-User Edition")
+    logger.info(f"  DB    : {DB_PATH}")
+    logger.info(f"  Moodle: {MOODLE_LOGIN_URL}")
     logger.info("=" * 60)
 
-    users = load_users(USERS_CONFIG_FILE)
-    if not users:
-        logger.error("Tidak ada user yang ditemukan. Program dihentikan.")
-        return
+    # Inisialisasi database (buat tabel jika belum ada)
+    db.init_db()
 
-    logger.info(f"Memuat {len(users)} user dari '{USERS_CONFIG_FILE}'.")
+    # Bangun dan jalankan aplikasi
+    application = build_application()
 
-    # Validasi awal: pastikan env var kredensial tersedia
-    active_users = [u for u in users if u.get("active", True)]
-    missing_vars = []
-    for u in active_users:
-        for key in ("env_username", "env_password"):
-            env_name = u.get(key, "")
-            if env_name and not os.environ.get(env_name):
-                missing_vars.append(f"  ⚠ '{env_name}' (untuk user '{u.get('name', '?')}')")
-    if missing_vars:
-        logger.warning(
-            "Environment variable berikut belum di-set atau kosong:\n" +
-            "\n".join(missing_vars) +
-            "\n→ Set env var via Render Dashboard → Environment, atau buat file .env lokal."
-        )
-
-    # Kirim notifikasi startup ke setiap user aktif
-    active_names = [u.get("name", "?") for u in active_users]
-    startup_msg  = _msg_startup(active_names)
-    for u_conf in active_users:
-        bot_token = os.environ.get(u_conf.get("env_telegram_token", ""), "") \
-                    or u_conf.get("telegram_bot_token", "")
-        chat_id   = os.environ.get(u_conf.get("env_telegram_chat_id", ""), "") \
-                    or u_conf.get("telegram_chat_id", "")
-        TelegramNotifier(bot_token, chat_id).send_message(startup_msg)
-
-    # -----------------------------------------------------------------------
-    # Infinite loop — mode utama untuk Render Background Worker
-    # Loop ini berjalan terus sampai menerima SIGTERM (Render shutdown)
-    # atau KeyboardInterrupt (Ctrl+C di lokal).
-    # -----------------------------------------------------------------------
-    logger.info(
-        f"Memulai loop polling — interval setiap {POLL_INTERVAL_SECONDS // 60} menit. "
-        f"Kirim SIGTERM atau tekan Ctrl+C untuk menghentikan."
+    logger.info("Bot berjalan... Tekan Ctrl+C untuk menghentikan.")
+    application.run_polling(
+        allowed_updates=["message", "callback_query"],
+        drop_pending_updates=True,  # Abaikan update yang antre selama bot mati
     )
 
-    try:
-        while not _shutdown_requested:
-            cycle_start = datetime.now()
-            logger.info(f"--- Siklus dimulai pada {cycle_start.strftime('%Y-%m-%d %H:%M:%S')} ---")
-
-            try:
-                run_cycle(users)
-            except Exception as e:
-                logger.exception(f"Error pada loop utama: {e}")
-
-            if _shutdown_requested:
-                break  # Keluar segera setelah siklus selesai jika SIGTERM diterima
-
-            logger.info(
-                f"Siklus selesai. Menunggu {POLL_INTERVAL_SECONDS // 60} menit "
-                f"sebelum pengecekan berikutnya..."
-            )
-            # Sleep dalam potongan kecil agar SIGTERM langsung merespons
-            for _ in range(POLL_INTERVAL_SECONDS):
-                if _shutdown_requested:
-                    break
-                time.sleep(1)
-
-    except KeyboardInterrupt:
-        # Tangkap Ctrl+C di lokal agar tidak muncul traceback
-        logger.info("Program dihentikan oleh pengguna (Ctrl+C). Sampai jumpa!")
-
-    logger.info("Worker berhenti dengan bersih.")
+    logger.info("Bot berhenti dengan bersih.")
 
 
 if __name__ == "__main__":

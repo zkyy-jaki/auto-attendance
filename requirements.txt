@@ -1,5 +1,17 @@
-wheel
-lxml
-beautifulsoup4
-requests
-python-dotenv
+# Moodle Auto-Attendance Bot — Multi-User Edition
+# Python >= 3.11 (wajib untuk ZoneInfo bawaan & asyncio improvements)
+
+# --- Telegram Bot Framework ---
+python-telegram-bot[job-queue]==21.10
+
+# --- Moodle scraping (dipertahankan dari kode lama) ---
+requests==2.32.3
+urllib3==2.2.3
+beautifulsoup4==4.12.3
+lxml==5.3.0
+
+# --- Enkripsi credential ---
+cryptography==43.0.3
+
+# --- Development lokal (load .env) ---
+python-dotenv==1.0.1

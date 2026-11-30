@@ -1,13 +1,24 @@
-credentials
+# Python cache & virtual environment
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
 
-__pycache__
-.venv
-
-# File credential lokal — JANGAN di-commit ke Git!
-# Salin .env.example menjadi .env lalu isi nilainya.
+# Environment variables & secrets (JANGAN PERNAH DI-COMMIT!)
 .env
-
-metadata/MetaData.csv
-metadata/Schedule.csv
-
+credentials
 *.ini
+
+# SQLite Database & WAL files (Otomatis dibuat di VPS saat runtime)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
