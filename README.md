@@ -14,8 +14,10 @@ Bot Telegram berbasis Python (`python-telegram-bot v21` + `SQLite WAL` + `Fernet
 * **100% Self-Service via Telegram Bot:** Setiap mahasiswa cukup chat ke bot untuk `/login`, mendownload `/template` CSV, dan mengupload file `schedule.csv` serta `metadata.csv` langsung di chat Telegram.
 * **CSV Dinamis (In-Memory) & Auto-Database:** Tidak perlu mengedit file kode atau membuat database manual di server. File database `moodle_bot.db` otomatis dibuat saat bot menyala, dan semua file CSV diproses langsung di memori (`BytesIO`).
 * **Keamanan Kredensial (Fernet AES-128-CBC + HMAC):** Pesan chat yang berisi password otomatis dihapus oleh bot, dan password disimpan terenkripsi menggunakan `MASTER_SECRET_KEY`.
-* **Isolasi & Concurrency Multi-User:** Background worker berjalan otomatis setiap **3 menit** dengan dukungan eksekusi paralel terkontrol (`asyncio.Semaphore`) dan isolasi error antar-user.
-* **Smart Validation & Retry:** Mendukung 3 metode presensi Moodle (`1` = Direct Link, `2` = Tombol Hadir/Present, `3` = Password), deteksi otomatis sesi yang dibuka dosen, serta retry otomatis jika server kampus sedang gangguan.
+* **Isolasi, Concurrency & NIM Prioritas:** Background worker berjalan setiap **3 menit** pada jam operasional (**05:00 – 19:00 WIB**) dengan eksekusi paralel terkontrol (`asyncio.Semaphore(3)`), isolasi error antar-user, serta dukungan urutan antrean NIM prioritas (`PRIORITY_NIMS` di `config.py`). Di luar jam operasional worker tetap idle, namun chat Telegram & upload CSV tetap aktif 24/7.
+* **Session Cookie Caching, Jitter & HTTP Retry:** Menyimpan cache cookie sesi Moodle di memori per user (dengan auto re-login 1x jika sesi expired) agar tidak login berulang setiap 3 menit, dilengkapi jitter acak untuk user non-prioritas serta retry ringan pada request `GET`/`HEAD`.
+* **Proteksi Account Lockout & Cooldown Notifikasi:** Jika login gagal **2x berturut-turut**, bot otomatis menjeda akun (`is_active = 0`) dan mengirim notifikasi Telegram agar user `/login` ulang (mencegah *lockout* akun SPADA). Error non-login diberi cooldown notifikasi 30 menit agar tidak spam.
+* **Smart Validation:** Mendukung 3 metode presensi Moodle (`1` = Direct Link, `2` = Tombol Hadir/Present, `3` = Password) serta deteksi otomatis sesi yang dibuka dosen.
 
 ---
 
@@ -140,6 +142,7 @@ Jika ingin menginstal langkah demi langkah secara manual di Ubuntu Server 24.04 
 > **PENTING:**
 > - File database SQLite (`moodle_bot.db`) otomatis terbuat di folder proyek saat bot pertama kali dijalankan.
 > - **JANGAN PERNAH** mengubah nilai `MASTER_SECRET_KEY` di `.env` setelah user sudah melakukan `/login`, karena password yang sudah tersimpan di `moodle_bot.db` memerlukan key yang sama untuk didekripsi.
+> - Pembatasan jam `05:00 – 19:00 WIB` hanya membuat worker absensi idle (tanpa query DB/akses SPADA) sementara handler Telegram tetap aktif 24/7. Jika VPS Anda menggunakan sistem *token waktu / uptime billing*, atur jadwal *Auto-Stop / Auto-Start* di dashboard provider VPS (misal mati `19:05`, nyala `04:55`) — `moodle-bot.service` akan otomatis berjalan kembali saat VPS menyala.
 
 ---
 

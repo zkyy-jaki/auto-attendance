@@ -33,6 +33,8 @@ from config import (
     PRIORITY_NIMS,
     TELEGRAM_BOT_TOKEN,
     TZ_WIB,
+    WORKER_ACTIVE_END,
+    WORKER_ACTIVE_START,
     WORKER_INTERVAL_SECONDS,
     WORKER_JITTER_MAX_SECONDS,
     validate_config,
@@ -99,6 +101,12 @@ async def moodle_worker_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     now = datetime.now(TZ_WIB)
     current_day = now.strftime("%A")[:3]       # Mon, Tue, ...
     current_time_str = now.strftime("%H:%M")   # HH:MM
+
+    if not (WORKER_ACTIVE_START <= current_time_str <= WORKER_ACTIVE_END):
+        logger.debug(
+            f"[Worker] Di luar jam operasional ({WORKER_ACTIVE_START}-{WORKER_ACTIVE_END} WIB), dilewati."
+        )
+        return
 
     logger.info(
         f"[Worker] Siklus dimulai — {now.strftime('%Y-%m-%d %H:%M:%S WIB')} "

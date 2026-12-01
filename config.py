@@ -57,6 +57,12 @@ DB_PATH: str = os.environ.get("DB_PATH", "moodle_bot.db")
 # Interval worker (detik) — 3 menit
 WORKER_INTERVAL_SECONDS: int = 180
 
+# Jam operasional background worker (WIB, format HH:MM inklusif)
+# Di luar rentang ini worker tidak query DB maupun menghubungi SPADA,
+# namun handler Telegram (/login, upload CSV, /status, dll.) tetap aktif 24/7.
+WORKER_ACTIVE_START: str = "05:00"
+WORKER_ACTIVE_END: str = "19:00"
+
 # Jitter acak (detik) sebelum request user non-prioritas agar traffic tidak seragam
 WORKER_JITTER_MAX_SECONDS: float = 3.0
 
