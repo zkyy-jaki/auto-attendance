@@ -10,8 +10,10 @@ Perubahan utama:
   - Semua waktu menggunakan ZoneInfo("Asia/Jakarta") (bukan timedelta manual).
 """
 
+import copy
 import html as std_html
 import logging
+import threading
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -21,6 +23,8 @@ import requests
 import urllib3
 from bs4 import BeautifulSoup
 from lxml import html
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from config import MOODLE_LOGIN_URL, TZ_WIB
 
@@ -52,6 +56,51 @@ class AttendanceResult:
     success: bool
     message: str           # Pesan untuk dikirim ke Telegram user
     skipped: bool = False  # True jika tidak ada sesi aktif (dosen belum buka)
+    login_failed: bool = False  # True jika kegagalan terjadi pada tahap login
+
+
+class _SessionExpiredError(Exception):
+    """Internal exception saat cookie sesi Moodle tidak lagi valid."""
+
+
+# ---------------------------------------------------------------------------
+# Thread-safe in-memory session cookie cache per Moodle username
+# ---------------------------------------------------------------------------
+
+_SESSION_CACHE: dict[str, requests.cookies.RequestsCookieJar] = {}
+_CACHE_LOCK = threading.Lock()
+_USER_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_user_lock(username: str) -> threading.Lock:
+    """Mengembalikan Lock per username agar worker & /absen_sekarang tidak race."""
+    with _CACHE_LOCK:
+        lock = _USER_LOCKS.get(username)
+        if lock is None:
+            lock = threading.Lock()
+            _USER_LOCKS[username] = lock
+        return lock
+
+
+def invalidate_session_cache(username: str) -> None:
+    """Menghapus cookie sesi tersimpan untuk username tertentu."""
+    if not username:
+        return
+    with _CACHE_LOCK:
+        _SESSION_CACHE.pop(username, None)
+
+
+def _get_cached_cookies(username: str) -> Optional[requests.cookies.RequestsCookieJar]:
+    with _CACHE_LOCK:
+        jar = _SESSION_CACHE.get(username)
+        return copy.deepcopy(jar) if jar is not None else None
+
+
+def _save_cached_cookies(
+    username: str, jar: requests.cookies.RequestsCookieJar
+) -> None:
+    with _CACHE_LOCK:
+        _SESSION_CACHE[username] = copy.deepcopy(jar)
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +200,16 @@ class MoodleClient:
 
         self.session = requests.Session()
         self.session.verify = False
+        # Retry ringan hanya untuk GET/HEAD pada error server sementara (502/503/504)
+        retry_strategy = Retry(
+            total=2,
+            backoff_factor=0.5,
+            status_forcelist=(502, 503, 504),
+            allowed_methods=frozenset({"GET", "HEAD"}),
+        )
+        adapter = HTTPAdapter(max_retries=retry_strategy)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self.session.headers.update({
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -171,13 +230,34 @@ class MoodleClient:
     # Login
     # ------------------------------------------------------------------
 
-    def login(self) -> bool:
+    @staticmethod
+    def _is_logged_out_response(resp: requests.Response) -> bool:
+        """
+        Mendeteksi apakah respons Moodle menandakan sesi belum login / sudah expired
+        (baik melalui redirect ke /login maupun halaman guest 200 OK).
+        """
+        final_url = (resp.url or "").lower()
+        if "/login/index.php" in final_url or final_url.rstrip("/").endswith("/login"):
+            return True
+
+        body_lower = (resp.text or "")[:15000].lower()
+        if 'name="logintoken"' in body_lower or "you are not logged in" in body_lower:
+            return True
+        if "guests cannot access" in body_lower:
+            return True
+        return False
+
+    def login(self, force: bool = False) -> bool:
         """
         Login ke Moodle. Mengekstrak logintoken dari halaman login terlebih dulu.
         Mengembalikan True jika sukses, False jika gagal.
         """
-        if self._logged_in:
+        if self._logged_in and not force:
             return True
+
+        if force:
+            self.session.cookies.clear()
+            self._logged_in = False
 
         logger.info(f"[{self.name}] Mencoba login ke Moodle: {MOODLE_LOGIN_URL}")
         try:
@@ -210,10 +290,12 @@ class MoodleClient:
             # 3. Validasi — jika masih di halaman login, berarti gagal
             if "login" in result.url or result.url.rstrip("/") == MOODLE_LOGIN_URL.rstrip("/"):
                 logger.error(f"[{self.name}] Login gagal — tetap di halaman login.")
+                invalidate_session_cache(self.username)
                 return False
 
             logger.info(f"[{self.name}] Login berhasil.")
             self._logged_in = True
+            _save_cached_cookies(self.username, self.session.cookies)
             return True
 
         except requests.exceptions.Timeout:
@@ -240,6 +322,9 @@ class MoodleClient:
         except requests.exceptions.RequestException as e:
             logger.error(f"[{self.name}] Gagal mengakses halaman attendance: {e}")
             return None
+
+        if self._is_logged_out_response(resp):
+            raise _SessionExpiredError("Sesi Moodle expired saat membuka halaman attendance")
 
         soup = BeautifulSoup(resp.content, "lxml")
 
@@ -336,19 +421,24 @@ class MoodleClient:
         # ── Tipe 1: Direct Link ──────────────────────────────────────────
         if meta.attendance_type == "1":
             try:
-                self.session.get(
+                resp = self.session.get(
                     meta.link,
                     headers={"Referer": meta.link},
                     allow_redirects=True,
                     timeout=HTTP_TIMEOUT,
                     verify=False,
                 )
+                resp.raise_for_status()
+                if self._is_logged_out_response(resp):
+                    raise _SessionExpiredError("Sesi Moodle expired saat direct link absen")
                 logger.info(f"[{self.name}] Absen direct link berhasil: {lecture_id}")
                 return AttendanceResult(
                     lecture_id=lecture_id,
                     success=True,
                     message=msg_success(self.name, lecture_id, meta.link, meta.attendance_type),
                 )
+            except _SessionExpiredError:
+                raise
             except requests.exceptions.RequestException as e:
                 reason = f"Koneksi error: {e}"
                 logger.error(f"[{self.name}] Gagal direct link absen [{lecture_id}]: {e}")
@@ -378,6 +468,10 @@ class MoodleClient:
                 verify=False,
             )
             att_page.raise_for_status()
+            if self._is_logged_out_response(att_page):
+                raise _SessionExpiredError("Sesi Moodle expired saat membuka form absen")
+        except _SessionExpiredError:
+            raise
         except requests.exceptions.RequestException as e:
             reason = f"Gagal membuka halaman form: {e}"
             logger.error(f"[{self.name}] {reason}")
@@ -460,6 +554,10 @@ class MoodleClient:
                 verify=False,
             )
             result.raise_for_status()
+            if self._is_logged_out_response(result):
+                raise _SessionExpiredError("Sesi Moodle expired saat submit form absen")
+        except _SessionExpiredError:
+            raise
         except requests.exceptions.RequestException as e:
             reason = f"Koneksi error saat submit form: {e}"
             logger.error(f"[{self.name}] Gagal POST absensi [{lecture_id}]: {e}")
@@ -535,6 +633,20 @@ def test_login(username: str, password: str) -> tuple[bool, str]:
 # Per-user attendance runner (dipanggil dari worker via asyncio.to_thread)
 # ---------------------------------------------------------------------------
 
+def _build_login_fail_results(
+    metas: list[LectureMeta], display_name: str
+) -> list[AttendanceResult]:
+    return [
+        AttendanceResult(
+            lecture_id=meta.lecture_id,
+            success=False,
+            login_failed=True,
+            message=msg_login_fail(display_name),
+        )
+        for meta in metas
+    ]
+
+
 def run_attendance_for_user(
     username: str,
     password: str,
@@ -542,42 +654,55 @@ def run_attendance_for_user(
     display_name: str = "",
 ) -> list[AttendanceResult]:
     """
-    Login ke Moodle lalu proses absensi untuk semua mata kuliah yang diberikan.
-
-    Args:
-        username: Username Moodle (plaintext).
-        password: Password Moodle (plaintext, sudah didekripsi).
-        metas: List LectureMeta yang perlu diabsen.
-        display_name: Nama tampilan untuk log.
-
-    Returns:
-        List AttendanceResult untuk setiap mata kuliah yang dicoba.
+    Memproses absensi untuk semua mata kuliah yang diberikan dengan reuse
+    cookie sesi Moodle (jika masih valid) serta auto re-login 1x bila expired.
+    Dilindungi per-user lock agar worker dan /absen_sekarang tidak race.
     """
     results: list[AttendanceResult] = []
 
     if not metas:
         return results
 
-    client = MoodleClient(
-        username=username, password=password, display_name=display_name
-    )
-    try:
-        if not client.login():
-            # Jika login gagal, tandai semua mata kuliah sebagai gagal
-            for meta in metas:
-                results.append(
-                    AttendanceResult(
-                        lecture_id=meta.lecture_id,
-                        success=False,
-                        message=msg_login_fail(display_name or username),
-                    )
-                )
+    label = display_name or username
+    user_lock = _get_user_lock(username)
+
+    with user_lock:
+        client = MoodleClient(
+            username=username, password=password, display_name=display_name
+        )
+        try:
+            cached_cookies = _get_cached_cookies(username)
+            if cached_cookies is not None:
+                client.session.cookies.update(cached_cookies)
+                client._logged_in = True
+                logger.debug(f"[{label}] Menggunakan cache cookie sesi Moodle.")
+            elif not client.login():
+                return _build_login_fail_results(metas, label)
+
+            relogged = False
+            for idx, meta in enumerate(metas):
+                try:
+                    result = client.mark_attendance(meta)
+                    results.append(result)
+                except _SessionExpiredError as exc:
+                    logger.info(f"[{label}] {exc} — mencoba re-login 1x.")
+                    invalidate_session_cache(username)
+                    if relogged or not client.login(force=True):
+                        # Login ulang gagal: tandai sisa matkul sebagai login_failed
+                        results.extend(_build_login_fail_results(metas[idx:], label))
+                        break
+                    relogged = True
+                    try:
+                        result = client.mark_attendance(meta)
+                    except _SessionExpiredError:
+                        result = AttendanceResult(
+                            lecture_id=meta.lecture_id,
+                            success=False,
+                            login_failed=True,
+                            message=msg_login_fail(label),
+                        )
+                    results.append(result)
+
             return results
-
-        for meta in metas:
-            result = client.mark_attendance(meta)
-            results.append(result)
-
-        return results
-    finally:
-        client.close()
+        finally:
+            client.close()

@@ -57,6 +57,18 @@ DB_PATH: str = os.environ.get("DB_PATH", "moodle_bot.db")
 # Interval worker (detik) — 3 menit
 WORKER_INTERVAL_SECONDS: int = 180
 
+# Jitter acak (detik) sebelum request user non-prioritas agar traffic tidak seragam
+WORKER_JITTER_MAX_SECONDS: float = 3.0
+
+# NIM prioritas yang selalu ditempatkan di urutan terdepan tiap siklus worker
+PRIORITY_NIMS: tuple[str, ...] = ("123240107", "123240123")
+
+# Batas gagal login berturut-turut sebelum akun otomatis dinonaktifkan (cegah lockout SPADA)
+LOGIN_MAX_FAILURES: int = 2
+
+# Cooldown notifikasi error non-login per mata kuliah (detik) — 30 menit
+ERROR_NOTIFY_COOLDOWN_SECONDS: int = 1800
+
 # ---------------------------------------------------------------------------
 # Validasi saat startup
 # ---------------------------------------------------------------------------

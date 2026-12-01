@@ -11,6 +11,8 @@ Arsitektur:
 import asyncio
 import html
 import logging
+import random
+import time
 from datetime import datetime, timedelta
 
 from telegram import Bot
@@ -25,10 +27,14 @@ from telegram.ext import (
 # Validasi konfigurasi PERTAMA KALI sebelum import modul lain yang bergantung padanya
 from config import (
     DB_PATH,
+    ERROR_NOTIFY_COOLDOWN_SECONDS,
+    LOGIN_MAX_FAILURES,
     MOODLE_LOGIN_URL,
+    PRIORITY_NIMS,
     TELEGRAM_BOT_TOKEN,
     TZ_WIB,
     WORKER_INTERVAL_SECONDS,
+    WORKER_JITTER_MAX_SECONDS,
     validate_config,
 )
 
@@ -47,13 +53,31 @@ from bot_handlers import (
     handle_csv_upload,
 )
 from crypto_utils import decrypt_str
-from moodle_client import LectureMeta, msg_worker_start, run_attendance_for_user
+from moodle_client import (
+    LectureMeta,
+    invalidate_session_cache,
+    msg_worker_start,
+    run_attendance_for_user,
+)
 
 logger = logging.getLogger(__name__)
 
 # Batasi maksimal 3 user diproses paralel ke server Moodle dalam satu waktu
 # agar cepat selesai tanpa membuat server kampus rate-limit / overload RAM VPS.
 WORKER_CONCURRENCY_LIMIT = 3
+
+# Tracker in-memory untuk proteksi lockout login & cooldown notifikasi error
+_login_fail_counts: dict[int, int] = {}
+_error_notify_last_sent: dict[tuple[int, str], float] = {}
+
+
+def _user_priority_key(item: tuple[int, list]) -> tuple[int, int]:
+    """Urutkan user agar NIM di PRIORITY_NIMS selalu berada di kloter terdepan."""
+    _, schedules = item
+    username = schedules[0]["moodle_username"] if schedules else ""
+    if username in PRIORITY_NIMS:
+        return (0, PRIORITY_NIMS.index(username))
+    return (1, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -121,9 +145,12 @@ async def moodle_worker_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     exc_info=True,
                 )
 
+    # Urutkan agar NIM prioritas selalu masuk kloter pertama
+    ordered_users = sorted(by_user.items(), key=_user_priority_key)
+
     # Proses user secara paralel terkontrol (maksimal WORKER_CONCURRENCY_LIMIT user sekaligus)
     await asyncio.gather(
-        *(_run_isolated(tid, scheds) for tid, scheds in by_user.items())
+        *(_run_isolated(tid, scheds) for tid, scheds in ordered_users)
     )
 
     logger.info("[Worker] Siklus selesai.")
@@ -219,6 +246,10 @@ async def _process_user_attendance(
         f"akan memproses {len(metas)} mata kuliah."
     )
 
+    # Jitter ringan untuk user non-prioritas agar traffic ke SPADA tidak seragam
+    if username not in PRIORITY_NIMS and WORKER_JITTER_MAX_SECONDS > 0:
+        await asyncio.sleep(random.uniform(0.5, WORKER_JITTER_MAX_SECONDS))
+
     # Jalankan login + absensi di thread terpisah (blocking I/O)
     try:
         results = await asyncio.to_thread(
@@ -240,7 +271,44 @@ async def _process_user_attendance(
         )
         return
 
+    # Tangani kegagalan login (cegah spam notifikasi & account lockout SPADA)
+    if results and any(r.login_failed for r in results):
+        fail_count = _login_fail_counts.get(telegram_id, 0) + 1
+        _login_fail_counts[telegram_id] = fail_count
+        if fail_count >= LOGIN_MAX_FAILURES:
+            db.set_user_active(telegram_id, False)
+            invalidate_session_cache(username)
+            _login_fail_counts.pop(telegram_id, None)
+            logger.warning(
+                f"[Worker] User {telegram_id} ({username}) dinonaktifkan otomatis "
+                f"setelah {fail_count}x login gagal berturut-turut."
+            )
+            await _safe_send(
+                bot, telegram_id,
+                "<b>Auto-Attendance Dijeda Otomatis</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"Login Moodle untuk <code>{html.escape(username)}</code> gagal "
+                f"<b>{fail_count}x berturut-turut</b>.\n\n"
+                "Untuk mencegah spam notifikasi dan menghindari <i>account lockout</i> "
+                "di SPADA, absensi otomatis Anda dinonaktifkan sementara.\n"
+                "Silakan perbarui kredensial dengan /login untuk mengaktifkan kembali."
+            )
+        else:
+            first_msg = next((r.message for r in results if r.message), "")
+            if first_msg:
+                await _safe_send(
+                    bot, telegram_id,
+                    f"{first_msg}\n\n"
+                    "<i>Jika gagal lagi pada siklus berikutnya, bot akan menjeda "
+                    "otomatis untuk melindungi akun SPADA Anda.</i>"
+                )
+        return
+
+    # Login berhasil — reset counter kegagalan login
+    _login_fail_counts.pop(telegram_id, None)
+
     # Kirim hasil & catat ke attendance_logs
+    now_mono = time.monotonic()
     for result in results:
         if result.skipped:
             # Dosen belum buka sesi — tidak perlu notifikasi, ini normal
@@ -249,8 +317,21 @@ async def _process_user_attendance(
             )
             continue
 
-        if result.message:
-            await _safe_send(bot, telegram_id, result.message)
+        if result.success:
+            _error_notify_last_sent.pop((telegram_id, result.lecture_id), None)
+            if result.message:
+                await _safe_send(bot, telegram_id, result.message)
+        else:
+            last_sent = _error_notify_last_sent.get((telegram_id, result.lecture_id), 0.0)
+            if (now_mono - last_sent) >= ERROR_NOTIFY_COOLDOWN_SECONDS:
+                if result.message:
+                    await _safe_send(bot, telegram_id, result.message)
+                _error_notify_last_sent[(telegram_id, result.lecture_id)] = now_mono
+            else:
+                logger.info(
+                    f"[Worker] [{username}] Notifikasi gagal '{result.lecture_id}' "
+                    "ditahan sementara (cooldown aktif)."
+                )
 
         status = "success" if result.success else "failed"
         inserted = db.log_attendance(telegram_id, result.lecture_id, status)

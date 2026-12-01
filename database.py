@@ -129,8 +129,8 @@ def upsert_user(
 ) -> None:
     """
     INSERT atau UPDATE (UPSERT) data user di tabel users.
-    Jika user sudah ada, hanya update username, password terenkripsi, dan
-    waktu update — is_active tidak berubah.
+    Jika user sudah ada, update username, password terenkripsi, waktu update,
+    dan aktifkan kembali is_active = 1 (misal setelah auto-pause karena gagal login).
     """
     with get_conn() as conn:
         conn.execute(
@@ -140,6 +140,7 @@ def upsert_user(
             ON CONFLICT(telegram_id) DO UPDATE SET
                 moodle_username     = excluded.moodle_username,
                 moodle_password_enc = excluded.moodle_password_enc,
+                is_active           = 1,
                 updated_at          = excluded.updated_at
             """,
             (telegram_id, moodle_username, moodle_password_enc, _now_str()),
@@ -176,6 +177,15 @@ def toggle_user_active(telegram_id: int) -> int:
             "SELECT is_active FROM users WHERE telegram_id = ?", (telegram_id,)
         ).fetchone()
         return row["is_active"] if row else 0
+
+
+def set_user_active(telegram_id: int, active: bool) -> None:
+    """Mengatur status is_active user secara eksplisit (1 atau 0)."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE users SET is_active = ?, updated_at = ? WHERE telegram_id = ?",
+            (1 if active else 0, _now_str(), telegram_id),
+        )
 
 
 def delete_user(telegram_id: int) -> None:

@@ -34,6 +34,7 @@ from config import TZ_WIB
 from crypto_utils import decrypt_str, encrypt_str
 from moodle_client import (
     LectureMeta,
+    invalidate_session_cache,
     run_attendance_for_user,
     test_login,
 )
@@ -338,6 +339,9 @@ async def received_password(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     # Login berhasil — enkripsi password dan simpan/update ke DB
     try:
+        old_user = db.get_user(telegram_id)
+        if old_user and old_user["moodle_username"] != username:
+            invalidate_session_cache(old_user["moodle_username"])
         password_enc = encrypt_str(password)
         db.upsert_user(
             telegram_id=telegram_id,
@@ -761,6 +765,7 @@ async def cmd_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     new_status = db.toggle_user_active(telegram_id)
+    invalidate_session_cache(user["moodle_username"])
 
     if new_status == 1:
         await _send_html(
@@ -924,6 +929,7 @@ async def cmd_hapus_akun(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _send_html(update, "Tidak ada akun yang terdaftar untuk dihapus.")
         return
 
+    invalidate_session_cache(user["moodle_username"])
     db.delete_user(telegram_id)
     await _send_html(
         update,
